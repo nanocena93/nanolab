@@ -1,0 +1,307 @@
+// --- НАСТРОЙКИ ПИНОВ ДВИГАТЕЛЕЙ (XY) ---
+#define EN_PIN_X 8
+#define STEP_PIN_X 9
+#define DIR_PIN_X 10
+#define EN_PIN_Y 2
+#define STEP_PIN_Y 3
+#define DIR_PIN_Y 4
+
+// --- ПИНЫ ДЛЯ UART УПРАВЛЕНИЯ TMC2208 ---
+#define X_SERIAL_TX 11
+#define Y_SERIAL_TX 12
+
+// --- ПИНЫ ДЛЯ СКАНИРОВАНИЯ ---
+const int LIGHT_SENSOR_PIN = A0;
+
+// --- ПАРАМЕТРЫ ДВИЖЕНИЯ И РИСОВАНИЯ (Физические координаты/Шаги) ---
+int rangeX = 100; // Общая ширина сканируемой области (макс. шаги X)
+int offsetX = 0;  // Физическая координата НАЧАЛА (min X, Home position)
+long currentPosX = 0; // Текущая физическая координата X
+int rangeY = 100; // Общая высота сканируемой области (макс. шаги Y)
+int offsetY = 0;  // Физическая координата НАЧАЛА (min Y, Home position)
+long currentPosY = 0; // Текущая физическая координата Y
+int microSecondsDelay = 400; // Скорость (меньше = быстрее)
+
+// --- ПАРАМЕТРЫ СКАНИРОВАНИЯ SLM (Локальные координаты) ---
+int SLM_SCAN_POINTS = 50; // Разрешение сканирования (N x N точек)
+
+// --- УПРАВЛЕНИЕ РЕЖИМАМИ И СОСТОЯНИЕМ ---
+enum Mode {
+  SQUARE,
+  SCAN
+};
+Mode currentMode = SQUARE; // Режим по умолчанию
+bool isScanning = false;
+bool isHoming = false;
+
+// --- БИБЛИОТЕКИ И ДРАЙВЕРЫ ---
+#include <TMCStepper.h>
+#include <SoftwareSerial.h>
+
+SoftwareSerial X_SERIAL(-1, X_SERIAL_TX); // RX=-1 (не используется), TX=11
+SoftwareSerial Y_SERIAL(-1, Y_SERIAL_TX); // RX=-1, TX=12
+
+TMC2208Stepper driverX(&X_SERIAL, 0); // Адрес по умолчанию = 0
+TMC2208Stepper driverY(&Y_SERIAL, 0);
+
+// --- Прототипы функций ---
+void setupMotors();
+void moveStep(int dirPin, int stepPin, long& currentPos, bool direction, int steps);
+void processCommand(String command);
+void executeSquare();
+void executeScan();
+void serialEvent();
+
+// ====================================================================
+// SETUP
+// ====================================================================
+void setup() {
+  Serial.begin(115200);
+  setupMotors();
+  Serial.println("SLM Controller Ready. Current Mode: SQUARE");
+}
+
+void setupMotors() {
+  // Инициализация UART для драйверов
+  X_SERIAL.begin(115200);
+  Y_SERIAL.begin(115200);
+
+  // Инициализация драйверов
+  driverX.begin();
+  driverY.begin();
+
+  // Настройка микрошага 1/32
+  driverX.microsteps(8);
+  driverY.microsteps(8);
+
+  // Настройка тока (в миллиамперах) — подбери под свои моторы!
+  driverX.rms_current(700); // Например, 500 мА
+  driverY.rms_current(700);
+
+  // Пины управления шагами
+  pinMode(EN_PIN_X, OUTPUT);
+  pinMode(STEP_PIN_X, OUTPUT);
+  pinMode(DIR_PIN_X, OUTPUT);
+  pinMode(EN_PIN_Y, OUTPUT);
+  pinMode(STEP_PIN_Y, OUTPUT);
+  pinMode(DIR_PIN_Y, OUTPUT);
+
+  // Включение драйверов (EN активен по низкому уровню)
+  digitalWrite(EN_PIN_X, LOW);
+  digitalWrite(EN_PIN_Y, LOW);
+}
+
+// ====================================================================
+// MAIN LOOP
+// ====================================================================
+void loop() {
+  if (isHoming) {
+    long targetX = offsetX;
+    long targetY = offsetY;
+    bool dirX = (targetX > currentPosX);
+    long stepsX = abs(targetX - currentPosX);
+    if (stepsX > 0) moveStep(DIR_PIN_X, STEP_PIN_X, currentPosX, dirX, stepsX);
+    bool dirY = (targetY > currentPosY);
+    long stepsY = abs(targetY - currentPosY);
+    if (stepsY > 0) moveStep(DIR_PIN_Y, STEP_PIN_Y, currentPosY, dirY, stepsY);
+    isHoming = false;
+    isScanning = false;
+    Serial.println("System: Homing finished. Position: (" + String(currentPosX) + "," + String(currentPosY) + ")");
+    return;
+  }
+
+  if (isScanning && currentMode == SCAN) {
+    executeScan();
+  }
+
+  if (currentMode == SQUARE) {
+    executeSquare();
+  }
+}
+
+// ====================================================================
+// ФУНКЦИИ ДВИЖЕНИЯ
+// ====================================================================
+void moveStep(int dirPin, int stepPin, long& currentPos, bool direction, int steps) {
+  if (steps <= 0) return;
+  digitalWrite(dirPin, direction);
+  for (int i = 0; i < steps; i++) {
+    digitalWrite(stepPin, HIGH);
+    delayMicroseconds(microSecondsDelay);
+    digitalWrite(stepPin, LOW);
+    delayMicroseconds(microSecondsDelay);
+  }
+  if (direction) {
+    currentPos += steps;
+  } else {
+    currentPos -= steps;
+  }
+}
+
+// ====================================================================
+// РЕЖИМЫ РАБОТЫ
+// ====================================================================
+void executeSquare() {
+  long corners[4][2] = {
+    {offsetX, offsetY},
+    {offsetX + rangeX, offsetY},
+    {offsetX + rangeX, offsetY + rangeY},
+    {offsetX, offsetY + rangeY}
+  };
+  static int cornerIndex = 0;
+  long targetX = corners[cornerIndex][0];
+  long targetY = corners[cornerIndex][1];
+  bool dirX = (targetX > currentPosX);
+  long stepsX = abs(targetX - currentPosX);
+  moveStep(DIR_PIN_X, STEP_PIN_X, currentPosX, dirX, stepsX);
+  bool dirY = (targetY > currentPosY);
+  long stepsY = abs(targetY - currentPosY);
+  moveStep(DIR_PIN_Y, STEP_PIN_Y, currentPosY, dirY, stepsY);
+  cornerIndex = (cornerIndex + 1) % 4;
+  delay(250);
+}
+
+void executeScan() {
+  int N = SLM_SCAN_POINTS;
+  if (rangeX % N != 0 || rangeY % N != 0) {
+    Serial.println("Error: Range is not divisible by Resolution N. Cannot scan.");
+    isScanning = false;
+    Serial.println("SCAN_END");
+    return;
+  }
+  long stepsPerPointX = rangeX / N;
+  long stepsPerPointY = rangeY / N;
+  static int y = 0;
+  if (y == 0) {
+    Serial.println("SCAN_START:");
+  }
+  long targetY = offsetY + (y * stepsPerPointY);
+  bool dirY = (targetY > currentPosY);
+  long stepsY = abs(targetY - currentPosY);
+  moveStep(DIR_PIN_Y, STEP_PIN_Y, currentPosY, dirY, stepsY);
+
+  long targetXStart = offsetX;
+  bool dirXStart = (targetXStart > currentPosX);
+  long stepsXStart = abs(targetXStart - currentPosX);
+  moveStep(DIR_PIN_X, STEP_PIN_X, currentPosX, dirXStart, stepsXStart);
+
+  for (int x = 0; x < N; x++) {
+    long targetX = offsetX + (x * stepsPerPointX);
+    bool dirX = (targetX > currentPosX);
+    long stepsX = abs(targetX - currentPosX);
+    moveStep(DIR_PIN_X, STEP_PIN_X, currentPosX, dirX, stepsX);
+
+    int lightValueA = analogRead(LIGHT_SENSOR_PIN);
+    int lightValueB = analogRead(A1);
+    int lightValueC = analogRead(A2);
+
+    Serial.print(x);
+    Serial.print(",");
+    Serial.print(y);
+    Serial.print(",");
+    Serial.print(lightValueA);
+    Serial.print(",");
+    Serial.print(lightValueB);
+    Serial.print(",");
+    Serial.println(lightValueC);
+  }
+  y++;
+  if (y >= N) {
+    isScanning = false;
+    y = 0;
+    Serial.println("SCAN_END");
+    Serial.println("System: SCAN finished.");
+  }
+}
+
+// ====================================================================
+// ОБРАБОТКА КОМАНД СЕРИАЛЬНОГО ПОРТА
+// ====================================================================
+void serialEvent() {
+  static String inputString = "";
+  while (Serial.available()) {
+    char inChar = (char)Serial.read();
+    inputString += inChar;
+    if (inChar == '\n') {
+      inputString.trim();
+      processCommand(inputString);
+      inputString = "";
+    }
+  }
+}
+
+void processCommand(String command) {
+  String cmdUpper = command;
+  cmdUpper.toUpperCase();
+  if (cmdUpper == "START") {
+    if (currentMode == SCAN) {
+      isScanning = true;
+      Serial.println("System: SCAN command accepted.");
+    } else {
+      Serial.println("Error: START is only available in SCAN mode.");
+    }
+  } else if (cmdUpper == "STOP") {
+    isScanning = false;
+    isHoming = true;
+    Serial.println("SCAN_END");
+    Serial.println("System: STOP command received. Returning to Home.");
+  } else if (cmdUpper == "MODE") {
+    isScanning = false;
+    if (currentMode == SQUARE) {
+      currentMode = SCAN;
+      Serial.println("System: Mode switched to SCAN. Use START to begin scan.");
+    } else {
+      currentMode = SQUARE;
+      Serial.println("System: Mode switched to SQUARE. Drawing alignment box.");
+    }
+  } else if (cmdUpper.startsWith("SET_SPEED")) {
+    int commaIndex = cmdUpper.indexOf(',');
+    if (commaIndex != -1) {
+      int us = cmdUpper.substring(commaIndex + 1).toInt();
+      if (us > 100) {
+        microSecondsDelay = us;
+        Serial.println("System: Speed set. microSecondsDelay = " + String(microSecondsDelay) + "us.");
+      } else {
+        Serial.println("Error: Speed value must be > 100 microseconds.");
+      }
+    } else {
+      Serial.println("Error: Invalid SET_SPEED format. Use SET_SPEED,<us>");
+    }
+  } else if (cmdUpper.startsWith("SET_RES")) {
+    int commaIndex = cmdUpper.indexOf(',');
+    if (commaIndex != -1) {
+      int N = cmdUpper.substring(commaIndex + 1).toInt();
+      if (N > 0 && rangeX % N == 0 && rangeY % N == 0) {
+        SLM_SCAN_POINTS = N;
+        Serial.println("System: Resolution set. SLM_SCAN_POINTS = " + String(SLM_SCAN_POINTS) + "x" + String(SLM_SCAN_POINTS) + ".");
+      } else {
+        Serial.println("Error: Invalid resolution N. N must be > 0 and a divisor of both rangeX (" + String(rangeX) + ") and rangeY (" + String(rangeY) + ").");
+      }
+    } else {
+      Serial.println("Error: Invalid SET_RES format. Use SET_RES,<N>");
+    }
+  } else {
+    int firstComma = command.indexOf(',');
+    int lastComma = command.lastIndexOf(',');
+    if (firstComma != -1 && lastComma != -1 && firstComma != lastComma && command.length() >= 5) {
+      char axisIndicator = command.charAt(0);
+      if (axisIndicator == '1' || axisIndicator == '2') {
+        String rangeStr = command.substring(firstComma + 1, lastComma);
+        String offsetStr = command.substring(lastComma + 1);
+        int range = rangeStr.toInt();
+        int offset = offsetStr.toInt();
+        if (axisIndicator == '1') {
+          rangeX = range;
+          offsetX = offset;
+          Serial.println("System: X limits set. RangeX=" + String(rangeX) + ", OffsetX=" + String(offsetX) + ".");
+        } else {
+          rangeY = range;
+          offsetY = offset;
+          Serial.println("System: Y limits set. RangeY=" + String(rangeY) + ", OffsetY=" + String(offsetY) + ".");
+        }
+        return;
+      }
+    }
+    Serial.println("Error: Unknown command or invalid format: " + command);
+  }
+}
